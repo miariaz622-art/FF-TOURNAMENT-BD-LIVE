@@ -1,0 +1,1028 @@
+<?php
+/**
+ * =====================================================================
+ * index.php
+ * Complete Telegram Group Management Bot — SINGLE FILE EDITION
+ * PHP 8+, MySQL (PDO), Telegram Bot API Webhook
+ * Compatible with BotBhai PHP Mode.
+ *
+ * BotBhai automatically injects BOT_TOKEN and BOT_USERNAME before this
+ * file runs. This file NEVER defines or hardcodes those constants.
+ *
+ * Everything else (DB connection, Telegram API wrapper, filters,
+ * commands, welcome/goodbye, settings) lives in this one file.
+ * =====================================================================
+ */
+
+declare(strict_types=1);
+
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+date_default_timezone_set('UTC');
+
+/* =====================================================================
+ * SECTION 1: CONFIGURATION
+ * DB_* constants are injected by BotBhai the same way BOT_TOKEN is.
+ * The fallback values below only apply for local/manual testing and
+ * are safe no-ops on BotBhai since defined() will already be true.
+ * WEBHOOK_SECRET is optional — if BotBhai (or you) sets it, the bot
+ * will validate Telegram's secret header on every request.
+ * ===================================================================== */
+if (!defined('DB_HOST')) define('DB_HOST', 'localhost');
+if (!defined('DB_NAME')) define('DB_NAME', 'telegram_bot');
+if (!defined('DB_USER')) define('DB_USER', 'root');
+if (!defined('DB_PASS')) define('DB_PASS', '');
+if (!defined('WEBHOOK_SECRET')) define('WEBHOOK_SECRET', '');
+
+define('DEFAULT_WELCOME_TEXT',
+    "🎉 <b>Welcome {first_name}!</b>\n\n" .
+    "❤️ Glad to have you in <b>{group_name}</b>\n" .
+    "👤 Name: {first_name} {last_name}\n" .
+    "🆔 Username: @{username}\n" .
+    "🔢 User ID: <code>{id}</code>\n" .
+    "👥 Members: {member_count}\n" .
+    "🕒 Joined: {date} {time}\n\n" .
+    "📜 Please read the /rules"
+);
+define('DEFAULT_GOODBYE_TEXT',
+    "😢 <b>Goodbye {first_name}</b>\n" .
+    "{first_name} has left {group_name}.\n" .
+    "🕒 {date} {time}\n" .
+    "We hope to see you again."
+);
+define('DEFAULT_FLOOD_LIMIT', 5);
+define('DEFAULT_FLOOD_SECONDS', 8);
+define('DEFAULT_WARN_LIMIT', 3);
+define('DEFAULT_RULES_TEXT', "No rules have been set for this group yet. Ask an admin to set them with /setrules.");
+
+/** Seed bad-word list. Extend anytime per-group with /filter add <word>. */
+define('SEED_BADWORDS', ['scam', 'porn', 'nudes', 'xxx', 'sex video', 'onlyfans']);
+
+/** Link patterns the anti-link filter blocks. */
+define('LINK_PATTERNS', [
+    '~https?://~i',
+    '~\bt\.me/~i',
+    '~telegram\.me/~i',
+    '~wa\.me/~i',
+    '~facebook\.com~i',
+    '~fb\.com~i',
+    '~instagram\.com~i',
+    '~youtube\.com~i',
+    '~youtu\.be~i',
+    '~discord\.gg~i',
+    '~discord\.com/invite~i',
+    '~\b[a-z0-9-]+\.(xyz|top|club|info|biz|tk|ml|ga|cf)\b~i',
+]);
+
+/* =====================================================================
+ * SECTION 2: DATABASE LAYER (PDO singleton + auto-migration)
+ * ===================================================================== */
+final class DB
+{
+    private static ?PDO $pdo = null;
+
+    public static function conn(): PDO
+    {
+        if (self::$pdo === null) {
+            $dsn = 'mysql:host=' . DB_HOST . ';dbname=' . DB_NAME . ';charset=utf8mb4';
+            self::$pdo = new PDO($dsn, DB_USER, DB_PASS, [
+                PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                PDO::ATTR_EMULATE_PREPARES   => false,
+            ]);
+            self::migrate(self::$pdo);
+        }
+        return self::$pdo;
+    }
+
+    /** Creates every table the bot needs if it doesn't already exist. */
+    private static function migrate(PDO $pdo): void
+    {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS chats (
+            chat_id BIGINT PRIMARY KEY,
+            chat_title VARCHAR(255) DEFAULT NULL,
+            welcome_enabled TINYINT(1) NOT NULL DEFAULT 1,
+            welcome_text TEXT DEFAULT NULL,
+            goodbye_enabled TINYINT(1) NOT NULL DEFAULT 1,
+            goodbye_text TEXT DEFAULT NULL,
+            rules_text TEXT DEFAULT NULL,
+            link_filter TINYINT(1) NOT NULL DEFAULT 1,
+            antispam TINYINT(1) NOT NULL DEFAULT 1,
+            antiflood TINYINT(1) NOT NULL DEFAULT 1,
+            flood_limit INT UNSIGNED NOT NULL DEFAULT " . DEFAULT_FLOOD_LIMIT . ",
+            flood_seconds INT UNSIGNED NOT NULL DEFAULT " . DEFAULT_FLOOD_SECONDS . ",
+            badword_filter TINYINT(1) NOT NULL DEFAULT 1,
+            warn_limit INT UNSIGNED NOT NULL DEFAULT " . DEFAULT_WARN_LIMIT . ",
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS users (
+            user_id BIGINT PRIMARY KEY,
+            username VARCHAR(255) DEFAULT NULL,
+            first_name VARCHAR(255) DEFAULT NULL,
+            last_name VARCHAR(255) DEFAULT NULL,
+            is_bot TINYINT(1) NOT NULL DEFAULT 0,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS chat_users (
+            chat_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            warns INT UNSIGNED NOT NULL DEFAULT 0,
+            is_muted TINYINT(1) NOT NULL DEFAULT 0,
+            is_banned TINYINT(1) NOT NULL DEFAULT 0,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            PRIMARY KEY (chat_id, user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS badwords (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            word VARCHAR(255) NOT NULL,
+            UNIQUE KEY uniq_chat_word (chat_id, word)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS flood_tracker (
+            chat_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            msg_count INT UNSIGNED NOT NULL DEFAULT 1,
+            window_start DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_hash VARCHAR(64) DEFAULT NULL,
+            repeat_count INT UNSIGNED NOT NULL DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        $pdo->exec("CREATE TABLE IF NOT EXISTS message_log (
+            id BIGINT AUTO_INCREMENT PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            message_id BIGINT NOT NULL,
+            user_id BIGINT DEFAULT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            KEY idx_chat_created (chat_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    }
+}
+
+/* =====================================================================
+ * SECTION 3: TELEGRAM API WRAPPER
+ * ===================================================================== */
+final class TG
+{
+    public static function call(string $method, array $params = []): array
+    {
+        $url = 'https://api.telegram.org/bot' . BOT_TOKEN . '/' . $method;
+
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_POSTFIELDS     => $params,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT        => 15,
+            CURLOPT_SSL_VERIFYPEER => true,
+        ]);
+        $response = curl_exec($ch);
+        $error    = curl_error($ch);
+        curl_close($ch);
+
+        if ($response === false) {
+            bot_log("cURL error on {$method}: {$error}");
+            return ['ok' => false, 'description' => $error];
+        }
+
+        $decoded = json_decode($response, true);
+        if (!is_array($decoded)) {
+            return ['ok' => false, 'description' => 'Invalid JSON response'];
+        }
+
+        if (empty($decoded['ok'])) {
+            bot_log("Telegram API error on {$method}: " . ($decoded['description'] ?? 'unknown'));
+        }
+
+        return $decoded;
+    }
+
+    public static function sendMessage(int $chatId, string $text, array $extra = []): array
+    {
+        return self::call('sendMessage', array_merge([
+            'chat_id'                  => $chatId,
+            'text'                     => $text,
+            'parse_mode'               => 'HTML',
+            'disable_web_page_preview' => true,
+        ], $extra));
+    }
+
+    public static function sendPhoto(int $chatId, string $photo, string $caption = '', array $extra = []): array
+    {
+        return self::call('sendPhoto', array_merge([
+            'chat_id'    => $chatId,
+            'photo'      => $photo,
+            'caption'    => $caption,
+            'parse_mode' => 'HTML',
+        ], $extra));
+    }
+
+    public static function deleteMessage(int $chatId, int $messageId): array
+    {
+        return self::call('deleteMessage', ['chat_id' => $chatId, 'message_id' => $messageId]);
+    }
+
+    public static function restrictChatMember(int $chatId, int $userId, array $permissions, ?int $untilDate = null): array
+    {
+        $params = [
+            'chat_id'     => $chatId,
+            'user_id'     => $userId,
+            'permissions' => json_encode($permissions),
+        ];
+        if ($untilDate !== null) {
+            $params['until_date'] = $untilDate;
+        }
+        return self::call('restrictChatMember', $params);
+    }
+
+    public static function banChatMember(int $chatId, int $userId, ?int $untilDate = null): array
+    {
+        $params = ['chat_id' => $chatId, 'user_id' => $userId];
+        if ($untilDate !== null) {
+            $params['until_date'] = $untilDate;
+        }
+        return self::call('banChatMember', $params);
+    }
+
+    public static function unbanChatMember(int $chatId, int $userId): array
+    {
+        return self::call('unbanChatMember', ['chat_id' => $chatId, 'user_id' => $userId, 'only_if_banned' => true]);
+    }
+
+    public static function getChatMember(int $chatId, int $userId): array
+    {
+        return self::call('getChatMember', ['chat_id' => $chatId, 'user_id' => $userId]);
+    }
+
+    public static function getChatMembersCount(int $chatId): int
+    {
+        $res = self::call('getChatMemberCount', ['chat_id' => $chatId]);
+        return (int)($res['result'] ?? 0);
+    }
+
+    public static function getUserProfilePhotoUrl(int $userId): ?string
+    {
+        $photos = self::call('getUserProfilePhotos', ['user_id' => $userId, 'limit' => 1]);
+        if (empty($photos['ok']) || empty($photos['result']['photos'][0])) {
+            return null;
+        }
+        $sizes = $photos['result']['photos'][0];
+        $fileId = end($sizes)['file_id'] ?? null;
+        if (!$fileId) {
+            return null;
+        }
+        $file = self::call('getFile', ['file_id' => $fileId]);
+        if (empty($file['ok']) || empty($file['result']['file_path'])) {
+            return null;
+        }
+        return 'https://api.telegram.org/file/bot' . BOT_TOKEN . '/' . $file['result']['file_path'];
+    }
+
+    public static function pinChatMessage(int $chatId, int $messageId, bool $notify = false): array
+    {
+        return self::call('pinChatMessage', [
+            'chat_id' => $chatId,
+            'message_id' => $messageId,
+            'disable_notification' => !$notify,
+        ]);
+    }
+
+    public static function unpinChatMessage(int $chatId, ?int $messageId = null): array
+    {
+        $params = ['chat_id' => $chatId];
+        if ($messageId !== null) {
+            $params['message_id'] = $messageId;
+        }
+        return self::call('unpinChatMessage', $params);
+    }
+
+    public static function answerCallbackQuery(string $callbackId, string $text = '', bool $alert = false): array
+    {
+        return self::call('answerCallbackQuery', [
+            'callback_query_id' => $callbackId,
+            'text'              => $text,
+            'show_alert'        => $alert,
+        ]);
+    }
+}
+
+/* =====================================================================
+ * SECTION 4: GENERIC HELPERS
+ * ===================================================================== */
+function bot_log(string $message): void
+{
+    error_log('[BOT] ' . date('Y-m-d H:i:s') . ' - ' . $message);
+}
+
+function h(string $text): string
+{
+    return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+}
+
+function full_name(array $user): string
+{
+    $name = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''));
+    return $name !== '' ? $name : 'User';
+}
+
+function mention(array $user): string
+{
+    $id = (int)($user['id'] ?? 0);
+    return '<a href="tg://user?id=' . $id . '">' . h(full_name($user)) . '</a>';
+}
+
+/** Replaces {placeholders} in welcome/goodbye/custom templates. */
+function apply_placeholders(string $template, array $user, array $chat, int $memberCount): string
+{
+    $replacements = [
+        '{first_name}'    => h((string)($user['first_name'] ?? '')),
+        '{last_name}'     => h((string)($user['last_name'] ?? '')),
+        '{username}'      => $user['username'] ?? 'N/A',
+        '{id}'            => (string)($user['id'] ?? ''),
+        '{group_name}'    => h((string)($chat['title'] ?? '')),
+        '{member_count}'  => (string)$memberCount,
+        '{date}'          => date('Y-m-d'),
+        '{time}'          => date('H:i:s'),
+    ];
+    return strtr($template, $replacements);
+}
+
+/* =====================================================================
+ * SECTION 5: DATA ACCESS HELPERS
+ * ===================================================================== */
+function ensure_chat_exists(int $chatId, string $title): void
+{
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("INSERT INTO chats (chat_id, chat_title, welcome_text, goodbye_text)
+        VALUES (:id, :title, :welcome, :goodbye)
+        ON DUPLICATE KEY UPDATE chat_title = :title2");
+    $stmt->execute([
+        ':id'      => $chatId,
+        ':title'   => $title,
+        ':welcome' => DEFAULT_WELCOME_TEXT,
+        ':goodbye' => DEFAULT_GOODBYE_TEXT,
+        ':title2'  => $title,
+    ]);
+}
+
+function get_chat_settings(int $chatId): array
+{
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("SELECT * FROM chats WHERE chat_id = :id");
+    $stmt->execute([':id' => $chatId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        ensure_chat_exists($chatId, '');
+        $stmt->execute([':id' => $chatId]);
+        $row = $stmt->fetch();
+    }
+    return $row;
+}
+
+function update_chat_setting(int $chatId, string $column, mixed $value): void
+{
+    $allowed = [
+        'welcome_enabled', 'welcome_text', 'goodbye_enabled', 'goodbye_text',
+        'rules_text', 'link_filter', 'antispam', 'antiflood', 'flood_limit',
+        'flood_seconds', 'badword_filter', 'warn_limit',
+    ];
+    if (!in_array($column, $allowed, true)) {
+        return;
+    }
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("UPDATE chats SET {$column} = :value WHERE chat_id = :id");
+    $stmt->execute([':value' => $value, ':id' => $chatId]);
+}
+
+function upsert_user(array $user): void
+{
+    if (empty($user['id'])) {
+        return;
+    }
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("INSERT INTO users (user_id, username, first_name, last_name, is_bot)
+        VALUES (:id, :username, :first, :last, :isbot)
+        ON DUPLICATE KEY UPDATE username = :username2, first_name = :first2, last_name = :last2");
+    $stmt->execute([
+        ':id'       => (int)$user['id'],
+        ':username' => $user['username'] ?? null,
+        ':first'    => $user['first_name'] ?? '',
+        ':last'     => $user['last_name'] ?? '',
+        ':isbot'    => !empty($user['is_bot']) ? 1 : 0,
+        ':username2'=> $user['username'] ?? null,
+        ':first2'   => $user['first_name'] ?? '',
+        ':last2'    => $user['last_name'] ?? '',
+    ]);
+}
+
+function get_chat_user(int $chatId, int $userId): array
+{
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("SELECT * FROM chat_users WHERE chat_id = :c AND user_id = :u");
+    $stmt->execute([':c' => $chatId, ':u' => $userId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        $ins = $pdo->prepare("INSERT INTO chat_users (chat_id, user_id) VALUES (:c, :u)");
+        $ins->execute([':c' => $chatId, ':u' => $userId]);
+        $row = ['chat_id' => $chatId, 'user_id' => $userId, 'warns' => 0, 'is_muted' => 0, 'is_banned' => 0];
+    }
+    return $row;
+}
+
+function log_message(int $chatId, int $messageId, int $userId): void
+{
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("INSERT INTO message_log (chat_id, message_id, user_id) VALUES (:c, :m, :u)");
+    $stmt->execute([':c' => $chatId, ':m' => $messageId, ':u' => $userId]);
+    $pdo->prepare("DELETE FROM message_log WHERE chat_id = :c AND id NOT IN (
+        SELECT id FROM (SELECT id FROM message_log WHERE chat_id = :c2 ORDER BY id DESC LIMIT 500) t)")
+        ->execute([':c' => $chatId, ':c2' => $chatId]);
+}
+
+/* =====================================================================
+ * SECTION 6: PERMISSIONS
+ * ===================================================================== */
+function is_group_admin(int $chatId, int $userId): bool
+{
+    static $cache = [];
+    $key = $chatId . ':' . $userId;
+    if (isset($cache[$key])) {
+        return $cache[$key];
+    }
+    $res = TG::getChatMember($chatId, $userId);
+    $status = $res['result']['status'] ?? '';
+    $isAdmin = in_array($status, ['administrator', 'creator'], true);
+    $cache[$key] = $isAdmin;
+    return $isAdmin;
+}
+
+/* =====================================================================
+ * SECTION 7: WELCOME / GOODBYE
+ * ===================================================================== */
+function handle_new_chat_members(array $message, int $chatId): void
+{
+    $chat = $message['chat'];
+    $settings = get_chat_settings($chatId);
+
+    foreach ($message['new_chat_members'] as $newUser) {
+        upsert_user($newUser);
+
+        if (!$settings['welcome_enabled']) {
+            continue;
+        }
+
+        $memberCount = TG::getChatMembersCount($chatId);
+        $template = $settings['welcome_text'] ?: DEFAULT_WELCOME_TEXT;
+        $text = apply_placeholders($template, $newUser, $chat, $memberCount);
+
+        $photoUrl = TG::getUserProfilePhotoUrl((int)$newUser['id']);
+        if ($photoUrl) {
+            TG::sendPhoto($chatId, $photoUrl, $text);
+        } else {
+            TG::sendMessage($chatId, $text);
+        }
+    }
+}
+
+function handle_left_chat_member(array $message, int $chatId): void
+{
+    $chat = $message['chat'];
+    $settings = get_chat_settings($chatId);
+
+    if (!$settings['goodbye_enabled']) {
+        return;
+    }
+
+    $leftUser = $message['left_chat_member'];
+    upsert_user($leftUser);
+
+    $memberCount = TG::getChatMembersCount($chatId);
+    $template = $settings['goodbye_text'] ?: DEFAULT_GOODBYE_TEXT;
+    $text = apply_placeholders($template, $leftUser, $chat, $memberCount);
+
+    TG::sendMessage($chatId, $text);
+}
+
+/* =====================================================================
+ * SECTION 8: FILTERS (anti-link, anti-spam, anti-flood, bad words)
+ * Each function returns true if it deleted the message (stop further
+ * processing), false otherwise.
+ * ===================================================================== */
+function run_link_filter(array $message, int $chatId, int $userId): bool
+{
+    $text = (string)($message['text'] ?? $message['caption'] ?? '');
+    if ($text === '') {
+        return false;
+    }
+    foreach (LINK_PATTERNS as $pattern) {
+        if (preg_match($pattern, $text)) {
+            TG::deleteMessage($chatId, (int)$message['message_id']);
+            TG::sendMessage($chatId, "🔗 " . mention($message['from']) . ", links are not allowed here!");
+            return true;
+        }
+    }
+    return false;
+}
+
+function run_badword_filter(array $message, int $chatId, int $userId): bool
+{
+    $text = strtolower((string)($message['text'] ?? $message['caption'] ?? ''));
+    if ($text === '') {
+        return false;
+    }
+
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("SELECT word FROM badwords WHERE chat_id = :c");
+    $stmt->execute([':c' => $chatId]);
+    $customWords = array_column($stmt->fetchAll(), 'word');
+    $words = array_merge(SEED_BADWORDS, $customWords);
+
+    foreach ($words as $bad) {
+        if ($bad !== '' && str_contains($text, strtolower($bad))) {
+            TG::deleteMessage($chatId, (int)$message['message_id']);
+            TG::sendMessage($chatId, "🚫 " . mention($message['from']) . ", that message was removed for violating chat rules.");
+            return true;
+        }
+    }
+    return false;
+}
+
+function run_antiflood_filter(array $message, int $chatId, int $userId, array $settings): bool
+{
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("SELECT * FROM flood_tracker WHERE chat_id = :c AND user_id = :u");
+    $stmt->execute([':c' => $chatId, ':u' => $userId]);
+    $row = $stmt->fetch();
+
+    $now = time();
+    $floodSeconds = (int)$settings['flood_seconds'];
+    $floodLimit = (int)$settings['flood_limit'];
+
+    if (!$row) {
+        $pdo->prepare("INSERT INTO flood_tracker (chat_id, user_id, msg_count, window_start) VALUES (:c, :u, 1, NOW())")
+            ->execute([':c' => $chatId, ':u' => $userId]);
+        return false;
+    }
+
+    $windowStart = strtotime($row['window_start']);
+    if (($now - $windowStart) > $floodSeconds) {
+        $pdo->prepare("UPDATE flood_tracker SET msg_count = 1, window_start = NOW() WHERE chat_id = :c AND user_id = :u")
+            ->execute([':c' => $chatId, ':u' => $userId]);
+        return false;
+    }
+
+    $newCount = (int)$row['msg_count'] + 1;
+
+    if ($newCount > $floodLimit) {
+        TG::deleteMessage($chatId, (int)$message['message_id']);
+        TG::restrictChatMember($chatId, $userId, ['can_send_messages' => false], $now + 3600);
+        $pdo->prepare("UPDATE flood_tracker SET msg_count = 0, window_start = NOW() WHERE chat_id = :c AND user_id = :u")
+            ->execute([':c' => $chatId, ':u' => $userId]);
+        TG::sendMessage($chatId, "🌊 " . mention($message['from']) . " was muted for 1 hour due to flooding.");
+        return true;
+    }
+
+    $pdo->prepare("UPDATE flood_tracker SET msg_count = :n WHERE chat_id = :c AND user_id = :u")
+        ->execute([':n' => $newCount, ':c' => $chatId, ':u' => $userId]);
+    return false;
+}
+
+function run_antispam_filter(array $message, int $chatId, int $userId): bool
+{
+    $text = (string)($message['text'] ?? $message['caption'] ?? '');
+    if ($text === '') {
+        return false;
+    }
+    $hash = md5(strtolower(trim($text)));
+
+    $pdo = DB::conn();
+    $stmt = $pdo->prepare("SELECT last_hash, repeat_count FROM flood_tracker WHERE chat_id = :c AND user_id = :u");
+    $stmt->execute([':c' => $chatId, ':u' => $userId]);
+    $row = $stmt->fetch();
+
+    if (!$row) {
+        return false;
+    }
+
+    if ($row['last_hash'] === $hash) {
+        $repeatCount = (int)$row['repeat_count'] + 1;
+        if ($repeatCount >= 3) {
+            TG::deleteMessage($chatId, (int)$message['message_id']);
+            $pdo->prepare("UPDATE flood_tracker SET repeat_count = 0 WHERE chat_id = :c AND user_id = :u")
+                ->execute([':c' => $chatId, ':u' => $userId]);
+            TG::sendMessage($chatId, "🚫 " . mention($message['from']) . ", please stop sending duplicate messages (spam).");
+            return true;
+        }
+        $pdo->prepare("UPDATE flood_tracker SET repeat_count = :r WHERE chat_id = :c AND user_id = :u")
+            ->execute([':r' => $repeatCount, ':c' => $chatId, ':u' => $userId]);
+    } else {
+        $pdo->prepare("UPDATE flood_tracker SET last_hash = :h, repeat_count = 0 WHERE chat_id = :c AND user_id = :u")
+            ->execute([':h' => $hash, ':c' => $chatId, ':u' => $userId]);
+    }
+
+    return false;
+}
+
+/* =====================================================================
+ * SECTION 9: WARN / MUTE / BAN / KICK ACTIONS
+ * ===================================================================== */
+function warn_user(int $chatId, int $targetId, string $reason): void
+{
+    $pdo = DB::conn();
+    $chatUser = get_chat_user($chatId, $targetId);
+    $settings = get_chat_settings($chatId);
+    $newWarns = (int)$chatUser['warns'] + 1;
+
+    $pdo->prepare("UPDATE chat_users SET warns = :w WHERE chat_id = :c AND user_id = :u")
+        ->execute([':w' => $newWarns, ':c' => $chatId, ':u' => $targetId]);
+
+    if ($newWarns >= (int)$settings['warn_limit']) {
+        TG::restrictChatMember($chatId, $targetId, ['can_send_messages' => false], time() + 3600);
+        $pdo->prepare("UPDATE chat_users SET warns = 0, is_muted = 1 WHERE chat_id = :c AND user_id = :u")
+            ->execute([':c' => $chatId, ':u' => $targetId]);
+        TG::sendMessage($chatId, "⚠️ <a href=\"tg://user?id={$targetId}\">User</a> reached the warn limit and has been muted for 1 hour.");
+        return;
+    }
+
+    TG::sendMessage($chatId, "⚠️ <a href=\"tg://user?id={$targetId}\">User</a> warned ({$newWarns}/{$settings['warn_limit']}). Reason: " . h($reason));
+}
+
+function unwarn_user(int $chatId, int $targetId): void
+{
+    $pdo = DB::conn();
+    $chatUser = get_chat_user($chatId, $targetId);
+    $newWarns = max(0, (int)$chatUser['warns'] - 1);
+    $pdo->prepare("UPDATE chat_users SET warns = :w WHERE chat_id = :c AND user_id = :u")
+        ->execute([':w' => $newWarns, ':c' => $chatId, ':u' => $targetId]);
+    TG::sendMessage($chatId, "✅ Warning removed. Current warns: {$newWarns}.");
+}
+
+/* =====================================================================
+ * SECTION 10: COMMAND ROUTER
+ * ===================================================================== */
+function extract_target_user(array $message): ?int
+{
+    if (!empty($message['reply_to_message']['from']['id'])) {
+        return (int)$message['reply_to_message']['from']['id'];
+    }
+    $text = (string)($message['text'] ?? '');
+    if (preg_match('/\s(\d{5,})/', $text, $m)) {
+        return (int)$m[1];
+    }
+    return null;
+}
+
+function command_arg_text(string $fullText): string
+{
+    $parts = explode(' ', $fullText, 2);
+    return trim($parts[1] ?? '');
+}
+
+function route_command(array $message, int $chatId, string $text): void
+{
+    $fromUser = $message['from'];
+    $userId = (int)$fromUser['id'];
+    $isAdmin = is_group_admin($chatId, $userId);
+
+    $command = strtolower(strtok($text, ' @'));
+
+    switch ($command) {
+        case '/start':
+            TG::sendMessage($chatId, "👋 I'm active and managing this group!");
+            break;
+
+        case '/help':
+            TG::sendMessage($chatId, get_help_text());
+            break;
+
+        case '/rules':
+            $settings = get_chat_settings($chatId);
+            TG::sendMessage($chatId, "📜 <b>Group Rules</b>\n\n" . h($settings['rules_text'] ?: DEFAULT_RULES_TEXT));
+            break;
+
+        case '/settings':
+            if ($isAdmin) send_settings_panel($chatId);
+            break;
+
+        case '/setrules':
+            if ($isAdmin) {
+                $arg = command_arg_text($text);
+                if ($arg === '') { TG::sendMessage($chatId, "Usage: /setrules <text>"); break; }
+                update_chat_setting($chatId, 'rules_text', $arg);
+                TG::sendMessage($chatId, "✅ Rules updated.");
+            }
+            break;
+
+        case '/setwelcome':
+            if ($isAdmin) {
+                $arg = command_arg_text($text);
+                if ($arg === '') { TG::sendMessage($chatId, "Usage: /setwelcome <text with {first_name} {group_name} etc.>"); break; }
+                update_chat_setting($chatId, 'welcome_text', $arg);
+                TG::sendMessage($chatId, "✅ Welcome message updated.");
+            }
+            break;
+
+        case '/setgoodbye':
+            if ($isAdmin) {
+                $arg = command_arg_text($text);
+                if ($arg === '') { TG::sendMessage($chatId, "Usage: /setgoodbye <text>"); break; }
+                update_chat_setting($chatId, 'goodbye_text', $arg);
+                TG::sendMessage($chatId, "✅ Goodbye message updated.");
+            }
+            break;
+
+        case '/link':
+            if ($isAdmin) toggle_setting($chatId, 'link_filter', command_arg_text($text), 'Anti-link');
+            break;
+
+        case '/spam':
+            if ($isAdmin) {
+                $state = strtolower(command_arg_text($text));
+                $value = $state === 'on' ? 1 : 0;
+                update_chat_setting($chatId, 'antispam', $value);
+                update_chat_setting($chatId, 'antiflood', $value);
+                TG::sendMessage($chatId, "✅ Anti-spam & anti-flood turned " . ($value ? 'ON' : 'OFF') . ".");
+            }
+            break;
+
+        case '/filter':
+            if ($isAdmin) handle_filter_command($chatId, $text);
+            break;
+
+        case '/warn':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID to warn."); break; }
+                $reason = command_arg_text($text) ?: 'No reason given';
+                warn_user($chatId, $target, $reason);
+            }
+            break;
+
+        case '/unwarn':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID."); break; }
+                unwarn_user($chatId, $target);
+            }
+            break;
+
+        case '/warns':
+            $target = extract_target_user($message) ?? $userId;
+            $cu = get_chat_user($chatId, $target);
+            TG::sendMessage($chatId, "⚠️ Warns: {$cu['warns']}");
+            break;
+
+        case '/ban':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID to ban."); break; }
+                TG::banChatMember($chatId, $target);
+                TG::sendMessage($chatId, "🔨 User banned.");
+            }
+            break;
+
+        case '/kick':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID to kick."); break; }
+                TG::banChatMember($chatId, $target);
+                TG::unbanChatMember($chatId, $target);
+                TG::sendMessage($chatId, "👢 User kicked.");
+            }
+            break;
+
+        case '/mute':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID to mute."); break; }
+                TG::restrictChatMember($chatId, $target, ['can_send_messages' => false]);
+                TG::sendMessage($chatId, "🔇 User muted.");
+            }
+            break;
+
+        case '/unmute':
+            if ($isAdmin) {
+                $target = extract_target_user($message);
+                if (!$target) { TG::sendMessage($chatId, "Reply to a user or provide their ID to unmute."); break; }
+                TG::restrictChatMember($chatId, $target, [
+                    'can_send_messages'         => true,
+                    'can_send_media_messages'   => true,
+                    'can_send_other_messages'   => true,
+                    'can_add_web_page_previews' => true,
+                ]);
+                TG::sendMessage($chatId, "🔊 User unmuted.");
+            }
+            break;
+
+        case '/pin':
+            if ($isAdmin && isset($message['reply_to_message']['message_id'])) {
+                TG::pinChatMessage($chatId, (int)$message['reply_to_message']['message_id']);
+                TG::sendMessage($chatId, "📌 Message pinned.");
+            }
+            break;
+
+        case '/unpin':
+            if ($isAdmin) {
+                TG::unpinChatMessage($chatId);
+                TG::sendMessage($chatId, "📌 Message unpinned.");
+            }
+            break;
+
+        case '/purge':
+            if ($isAdmin && isset($message['reply_to_message']['message_id'])) {
+                purge_messages($chatId, (int)$message['reply_to_message']['message_id'], (int)$message['message_id']);
+            }
+            break;
+
+        case '/stats':
+            if ($isAdmin) {
+                $count = TG::getChatMembersCount($chatId);
+                TG::sendMessage($chatId, "📊 Members: {$count}");
+            }
+            break;
+    }
+}
+
+function toggle_setting(int $chatId, string $column, string $arg, string $label): void
+{
+    $value = strtolower($arg) === 'on' ? 1 : 0;
+    update_chat_setting($chatId, $column, $value);
+    TG::sendMessage($chatId, "✅ {$label} turned " . ($value ? 'ON' : 'OFF') . ".");
+}
+
+function handle_filter_command(int $chatId, string $text): void
+{
+    $parts = explode(' ', $text, 3);
+    $sub = strtolower($parts[1] ?? '');
+    $pdo = DB::conn();
+
+    if ($sub === 'add' && !empty($parts[2])) {
+        $word = trim(strtolower($parts[2]));
+        $stmt = $pdo->prepare("INSERT IGNORE INTO badwords (chat_id, word) VALUES (:c, :w)");
+        $stmt->execute([':c' => $chatId, ':w' => $word]);
+        TG::sendMessage($chatId, "✅ Added \"" . h($word) . "\" to the bad word list.");
+        return;
+    }
+
+    if ($sub === 'remove' && !empty($parts[2])) {
+        $word = trim(strtolower($parts[2]));
+        $stmt = $pdo->prepare("DELETE FROM badwords WHERE chat_id = :c AND word = :w");
+        $stmt->execute([':c' => $chatId, ':w' => $word]);
+        TG::sendMessage($chatId, "✅ Removed \"" . h($word) . "\" from the bad word list.");
+        return;
+    }
+
+    if ($sub === 'list') {
+        $stmt = $pdo->prepare("SELECT word FROM badwords WHERE chat_id = :c");
+        $stmt->execute([':c' => $chatId]);
+        $words = array_column($stmt->fetchAll(), 'word');
+        $all = array_merge(SEED_BADWORDS, $words);
+        TG::sendMessage($chatId, "🚫 Filtered words:\n" . h(implode(', ', $all)));
+        return;
+    }
+
+    TG::sendMessage($chatId, "Usage: /filter add <word> | /filter remove <word> | /filter list");
+}
+
+function purge_messages(int $chatId, int $fromMessageId, int $toMessageId): void
+{
+    for ($id = $fromMessageId; $id <= $toMessageId; $id++) {
+        TG::deleteMessage($chatId, $id);
+    }
+}
+
+function get_help_text(): string
+{
+    return "<b>🤖 Group Management Bot — Commands</b>\n\n" .
+        "<b>General</b>\n/rules — show group rules\n/warns — show your warn count\n\n" .
+        "<b>Admin — Settings</b>\n/settings\n/setwelcome &lt;text&gt;\n/setgoodbye &lt;text&gt;\n/setrules &lt;text&gt;\n" .
+        "/link on|off\n/spam on|off\n/filter add|remove|list &lt;word&gt;\n\n" .
+        "<b>Admin — Moderation</b>\n/warn (reply)\n/unwarn (reply)\n/ban (reply)\n/kick (reply)\n" .
+        "/mute (reply)\n/unmute (reply)\n/pin (reply)\n/unpin\n/purge (reply)\n/stats";
+}
+
+function send_settings_panel(int $chatId): void
+{
+    $s = get_chat_settings($chatId);
+    $text = "⚙️ <b>Group Settings</b>\n\n" .
+        "Welcome: " . ($s['welcome_enabled'] ? 'ON' : 'OFF') . "\n" .
+        "Goodbye: " . ($s['goodbye_enabled'] ? 'ON' : 'OFF') . "\n" .
+        "Anti-Link: " . ($s['link_filter'] ? 'ON' : 'OFF') . "\n" .
+        "Anti-Spam: " . ($s['antispam'] ? 'ON' : 'OFF') . "\n" .
+        "Anti-Flood: " . ($s['antiflood'] ? 'ON' : 'OFF') . " (limit {$s['flood_limit']}/{$s['flood_seconds']}s)\n" .
+        "Bad Word Filter: " . ($s['badword_filter'] ? 'ON' : 'OFF') . "\n" .
+        "Warn Limit: {$s['warn_limit']}\n\n" .
+        "Use /link on|off, /spam on|off, /setwelcome, /setgoodbye, /setrules, /filter add|remove|list to change these.";
+    TG::sendMessage($chatId, $text);
+}
+
+function handle_callback_query(array $callback): void
+{
+    TG::answerCallbackQuery((string)($callback['id'] ?? ''));
+}
+
+/* =====================================================================
+ * SECTION 11: MAIN MESSAGE HANDLER
+ * ===================================================================== */
+function handle_group_message(array $message, int $chatId): void
+{
+    $settings = get_chat_settings($chatId);
+    $userId = (int)($message['from']['id'] ?? 0);
+    $isAdmin = $userId > 0 && is_group_admin($chatId, $userId);
+
+    log_message($chatId, (int)($message['message_id'] ?? 0), $userId);
+
+    if (!$isAdmin) {
+        if ($settings['link_filter'] && run_link_filter($message, $chatId, $userId)) return;
+        if ($settings['badword_filter'] && run_badword_filter($message, $chatId, $userId)) return;
+        if ($settings['antiflood'] && run_antiflood_filter($message, $chatId, $userId, $settings)) return;
+        if ($settings['antispam'] && run_antispam_filter($message, $chatId, $userId)) return;
+    }
+
+    $text = (string)($message['text'] ?? $message['caption'] ?? '');
+    if ($text !== '' && $text[0] === '/') {
+        route_command($message, $chatId, $text);
+    }
+}
+
+function handle_private_message(array $message): void
+{
+    $chatId = (int)($message['chat']['id'] ?? 0);
+    $text = trim((string)($message['text'] ?? ''));
+    if ($chatId === 0) return;
+
+    if (str_starts_with($text, '/start')) {
+        TG::sendMessage($chatId, "👋 <b>Hello!</b>\nAdd me to your group and promote me to admin to start managing it.\nUse /help for commands.");
+        return;
+    }
+    if (str_starts_with($text, '/help')) {
+        TG::sendMessage($chatId, get_help_text());
+    }
+}
+
+/* =====================================================================
+ * SECTION 12: WEBHOOK ENTRY POINT
+ * ===================================================================== */
+if (WEBHOOK_SECRET !== '') {
+    $incoming = $_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '';
+    if (!hash_equals(WEBHOOK_SECRET, $incoming)) {
+        http_response_code(403);
+        exit;
+    }
+}
+
+$raw = file_get_contents('php://input');
+if ($raw === false || $raw === '') {
+    http_response_code(200);
+    echo 'Bot is running.';
+    exit;
+}
+
+$update = json_decode($raw, true);
+if (!is_array($update)) {
+    http_response_code(200);
+    exit;
+}
+
+try {
+    if (isset($update['callback_query'])) {
+        handle_callback_query($update['callback_query']);
+    } elseif (isset($update['message']) || isset($update['edited_message'])) {
+        $message = $update['message'] ?? $update['edited_message'];
+        $chat = $message['chat'] ?? null;
+
+        if (is_array($chat)) {
+            $chatType = $chat['type'] ?? '';
+
+            if ($chatType === 'private') {
+                handle_private_message($message);
+            } elseif (in_array($chatType, ['group', 'supergroup'], true)) {
+                $chatId = (int)$chat['id'];
+                ensure_chat_exists($chatId, (string)($chat['title'] ?? ''));
+
+                if (isset($message['from']) && is_array($message['from'])) {
+                    upsert_user($message['from']);
+                }
+
+                if (!empty($message['new_chat_members'])) {
+                    handle_new_chat_members($message, $chatId);
+                } elseif (!empty($message['left_chat_member'])) {
+                    handle_left_chat_member($message, $chatId);
+                } elseif (isset($message['text']) || isset($message['caption'])) {
+                    handle_group_message($message, $chatId);
+                }
+            }
+        }
+    }
+} catch (Throwable $e) {
+    bot_log('Unhandled exception: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
+}
+
+http_response_code(200);
+exit;
